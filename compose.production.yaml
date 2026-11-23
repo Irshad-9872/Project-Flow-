@@ -1,0 +1,149 @@
+services:
+  proxy:
+    image: caddy:2-alpine
+    ports: ['80:80','443:443','443:443/udp']
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?Set the deployment domain}
+      ACME_EMAIL: ${ACME_EMAIL:?Set ACME contact email}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      app: {condition: service_healthy}
+    restart: unless-stopped
+  app:
+    image: projectflow:3.0.0-rc.2
+    build: .
+    environment:
+      APP_ENV: production
+      NODE_ENV: production
+      APP_URL: ${APP_URL:?Set the public HTTPS URL}
+      APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:?Generate with setup}
+      PGHOST: db
+      PGUSER: projectflow
+      PGDATABASE: projectflow
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set database password}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:?Generate with setup}
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:?Set admin email}
+      REGISTRATION_MODE: invite
+      TRUST_PROXY: 'true'
+      EMAIL_PROVIDER: postmark
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      POSTMARK_SERVER_TOKEN: ${POSTMARK_SERVER_TOKEN:-}
+      POSTMARK_MESSAGE_STREAM: ${POSTMARK_MESSAGE_STREAM:-outbound}
+      POSTMARK_WEBHOOK_USERNAME: ${POSTMARK_WEBHOOK_USERNAME:-}
+      POSTMARK_WEBHOOK_PASSWORD: ${POSTMARK_WEBHOOK_PASSWORD:-}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      BEDROCK_MODEL_ID: ${BEDROCK_MODEL_ID:-}
+      BEDROCK_ENDPOINT_URL: ${BEDROCK_ENDPOINT_URL:-}
+      BEDROCK_GUARDRAIL_ID: ${BEDROCK_GUARDRAIL_ID:-}
+      BEDROCK_GUARDRAIL_VERSION: ${BEDROCK_GUARDRAIL_VERSION:-1}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+      OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_ORGANIZATION_ID: ${OIDC_ORGANIZATION_ID:-1}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      STRIPE_PRICE_PROFESSIONAL: ${STRIPE_PRICE_PROFESSIONAL:-}
+      STRIPE_PRICE_BUSINESS: ${STRIPE_PRICE_BUSINESS:-}
+      STRIPE_PRICE_ENTERPRISE: ${STRIPE_PRICE_ENTERPRISE:-}
+      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
+      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
+      RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
+      RAZORPAY_PLAN_PROFESSIONAL: ${RAZORPAY_PLAN_PROFESSIONAL:-}
+      RAZORPAY_PLAN_BUSINESS: ${RAZORPAY_PLAN_BUSINESS:-}
+      RAZORPAY_PLAN_ENTERPRISE: ${RAZORPAY_PLAN_ENTERPRISE:-}
+      BILLING_ENFORCE: ${BILLING_ENFORCE:-false}
+      METRICS_TOKEN: ${METRICS_TOKEN:?Generate with setup}
+      UPLOAD_DIR: /data/uploads
+      CLAMAV_HOST: ${CLAMAV_HOST:-}
+      CLAMAV_PORT: ${CLAMAV_PORT:-3310}
+    volumes: ['uploads:/data/uploads']
+    depends_on:
+      db: {condition: service_healthy}
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs: ['/tmp:rw,noexec,nosuid,size=64m']
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    mem_limit: 768m
+    cpus: 2
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: projectflow
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DB_ADMIN_PASSWORD:?Generate with setup}
+      APP_DB_PASSWORD: ${POSTGRES_PASSWORD:?Generate with setup}
+    volumes:
+      - production_postgres_data:/var/lib/postgresql/data
+      - ./deploy/init-db.sh:/docker-entrypoint-initdb.d/10-app-user.sh:ro
+    healthcheck:
+      test: ['CMD-SHELL','pg_isready -U postgres -d projectflow']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+    mem_limit: 1g
+  backup:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: backup
+    environment:
+      APP_DB_PASSWORD: ${POSTGRES_PASSWORD:?Set database password}
+      PGHOST: db
+      PGUSER: projectflow
+      PGDATABASE: projectflow
+      BACKUP_ENCRYPTION_PASSWORD: ${BACKUP_ENCRYPTION_PASSWORD:?Generate with setup}
+    volumes:
+      - ${BACKUP_DIRECTORY:-./backups}:/backups
+      - uploads:/uploads:ro
+    depends_on:
+      app: {condition: service_healthy}
+    restart: unless-stopped
+    healthcheck:
+      test: ['CMD-SHELL','test -f /backups/last-success && test $$(($$(date +%s) - $$(cat /backups/last-success))) -lt 172800']
+      interval: 1h
+      timeout: 5s
+      start_period: 10m
+      retries: 1
+  antivirus:
+    image: clamav/clamav:stable_base
+    profiles: [attachments]
+    volumes: ['antivirus_definitions:/var/lib/clamav']
+    restart: unless-stopped
+    mem_limit: 2g
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: [observability]
+    environment:
+      METRICS_TOKEN: ${METRICS_TOKEN:?Generate with setup}
+    entrypoint: ['/bin/sh','/etc/projectflow/prometheus.sh']
+    volumes:
+      - ./deploy/prometheus.sh:/etc/projectflow/prometheus.sh:ro
+      - prometheus_data:/prometheus
+    ports: ['127.0.0.1:9090:9090']
+    restart: unless-stopped
+  grafana:
+    image: grafana/grafana:12.1.1
+    profiles: [observability]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Generate with setup}
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+    volumes: ['grafana_data:/var/lib/grafana']
+    ports: ['127.0.0.1:3001:3000']
+    restart: unless-stopped
+volumes:
+  antivirus_definitions:
+  prometheus_data:
+  grafana_data:
+  production_postgres_data:
+  uploads:
+  caddy_data:
+  caddy_config:

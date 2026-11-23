@@ -1,0 +1,51 @@
+import test from 'node:test';import assert from 'node:assert/strict';import {chromium} from 'playwright-core';import {base,resetTestRateLimits,call,login,createUser,newProject} from './helpers.mjs';
+test('member dashboard and timesheet editor are personal; managers review submitted entries in the browser',{skip:!process.env.TEST_BROWSER_PATH},async()=>{
+ await resetTestRateLimits();const admin=(await login()).cookie,project=await newProject(admin,'workspace'),member=await createUser(admin,'member',project),other=await createUser(admin,'member',project),manager=await createUser(admin,'manager',project);
+ const task=(await call('/issues','POST',{project,title:'Personal dashboard task',assignee:member.memberId},admin,201)).body.id;
+ const otherTask=(await call('/issues','POST',{project,title:'Other members dashboard task',assignee:other.memberId},admin,201)).body.id;
+ const clientId=(await call('/state','GET',undefined,member.cookie)).body.projects.find(p=>p.id===project).clientId;
+ const now=new Date(),day=[now.getFullYear(),String(now.getMonth()+1).padStart(2,'0'),String(now.getDate()).padStart(2,'0')].join('-');await call('/worklogs','POST',{issue:task,date:day,hours:2,description:'My editable browser entry'},member.cookie,201);await call('/worklogs','POST',{issue:otherTask,date:day,hours:3,description:'Other users browser entry'},other.cookie,201);
+ const browser=await chromium.launch({headless:true,executablePath:process.env.TEST_BROWSER_PATH,args:['--no-sandbox','--disable-dev-shm-usage']});
+ try{
+  const mc=await browser.newContext(),gc=await browser.newContext();const page=await mc.newPage(),reviewer=await gc.newPage();page.on('pageerror',e=>console.log('Browser error: '+e.message));
+  async function signIn(p,u){await p.goto(base);await p.getByLabel('Username',{exact:true}).fill(u.username);await p.getByLabel('Password',{exact:true}).fill(u.password);await p.getByRole('button',{name:'Sign in →',exact:true}).click();await p.locator('nav').waitFor()}
+  await signIn(page,member);await page.getByRole('heading',{name:'Your work, in focus.',exact:true}).waitFor();assert((await page.locator('main').innerText()).includes('Personal dashboard task'));assert(!(await page.locator('main').innerText()).includes('Other members dashboard task'));
+  await page.getByRole('button',{name:'Timesheets',exact:true}).click();
+  const hours=page.getByLabel('Personal dashboard task '+day+' hours',{exact:true});
+  await hours.waitFor();assert.equal(await hours.inputValue(),'2.00');
+  assert.equal(await page.getByLabel('Other members dashboard task '+day+' hours',{exact:true}).count(),0);
+  await page.getByRole('button',{name:'Note for Personal dashboard task '+day,exact:true}).click();
+  await page.getByLabel('Cell note',{exact:true}).fill('Corrected browser draft');
+  await page.getByRole('button',{name:'Save note',exact:true}).click();
+  await page.getByRole('button',{name:/Add Row/}).click();
+  await page.getByLabel('Client',{exact:true}).selectOption(String(clientId));
+  await page.getByLabel('Project',{exact:true}).selectOption(project);
+  await page.getByLabel('Task',{exact:true}).selectOption(otherTask);
+  await page.getByRole('button',{name:'Add task',exact:true}).click();
+  const added=page.getByLabel('Other members dashboard task '+day+' hours',{exact:true});
+  assert.equal(await added.inputValue(),'');
+  await added.fill('1.25');
+  await hours.fill('4.50');
+  await page.getByRole('button',{name:'Billable Personal dashboard task',exact:true}).click();
+  await page.getByRole('button',{name:'Save changes',exact:true}).click();
+  await page.getByRole('status').filter({hasText:'All changes saved'}).waitFor();
+  assert.equal(await hours.inputValue(),'4.50');
+  assert.equal(await added.inputValue(),'1.25');
+  await page.getByRole('button',{name:'Submit this week',exact:true}).click();
+  await page.getByText('Submitted',{exact:true}).waitFor();
+  assert(await hours.isDisabled());
+  await signIn(reviewer,manager);await reviewer.getByRole('button',{name:'Timesheets',exact:true}).click();const queue=reviewer.getByRole('region',{name:'Timesheet approval queue'});const row=queue.locator('.resource').filter({hasText:member.name});await row.waitFor();await row.getByRole('button',{name:'Review timesheet',exact:true}).click();await queue.getByText('Corrected browser draft',{exact:true}).waitFor();await queue.getByLabel('Reviewer notes').fill('Please clarify this entry');await queue.getByRole('button',{name:'Return for changes',exact:true}).click();
+  await page.reload();await page.getByRole('button',{name:'Timesheets',exact:true}).click();await page.getByText('Returned for changes',{exact:true}).waitFor();assert(await hours.isEnabled());await page.getByRole('button',{name:'Submit this week',exact:true}).click();await reviewer.getByRole('button',{name:'Refresh queue',exact:true}).click();await row.getByRole('button',{name:'Review timesheet',exact:true}).click();await queue.getByRole('button',{name:'Approve timesheet',exact:true}).click();await page.reload();await page.getByRole('button',{name:'Timesheets',exact:true}).click();await page.getByText('Approved',{exact:true}).waitFor();assert(await hours.isDisabled());
+  await page.getByRole('button',{name:/Next/}).click();
+  await page.getByRole('button',{name:'Copy Last Week',exact:true}).click();
+  const next=new Date(day+'T00:00:00Z');next.setUTCDate(next.getUTCDate()+7);
+  const copied=page.getByLabel('Personal dashboard task '+next.toISOString().slice(0,10)+' hours',{exact:true});
+  await copied.waitFor();assert.equal(await copied.inputValue(),'4.50');
+  await page.getByRole('button',{name:'Save changes',exact:true}).click();
+  await page.getByRole('status').filter({hasText:'All changes saved'}).waitFor();
+  await page.setViewportSize({width:390,height:844});
+  const monday=page.locator('.ts-grid thead th').filter({hasText:'Mon'});
+  assert.equal(await monday.evaluate(node=>getComputedStyle(node).display),'table-cell');
+  assert(await page.locator('.ts-grid').evaluate(node=>node.parentElement.scrollWidth>node.parentElement.clientWidth));
+ }finally{await browser.close()}
+});

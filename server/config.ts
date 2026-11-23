@@ -1,0 +1,14 @@
+import {z} from 'zod';
+export const production=process.env.APP_ENV==='production';
+export const appUrl=(process.env.APP_URL||'http://localhost:8080').replace(/\/$/,'');
+const parsed=new URL(appUrl);if(!['http:','https:'].includes(parsed.protocol)||parsed.username||parsed.password)throw new Error('APP_URL must be an HTTP(S) origin');
+if(production&&parsed.protocol!=='https:')throw new Error('Production APP_URL requires HTTPS. Use APP_ENV=development for localhost.');
+export const encryptionKey=process.env.APP_ENCRYPTION_KEY||'';
+if(!/^[a-f0-9]{64}$/.test(encryptionKey))throw new Error('APP_ENCRYPTION_KEY must contain 64 hexadecimal characters. Run npm run setup.');
+export const registrationMode=z.enum(['invite','closed','open']).parse(process.env.REGISTRATION_MODE||'invite');
+export const cookieSecure=production||process.env.COOKIE_SECURE==='true';
+export const uploadDir=process.env.UPLOAD_DIR||'/tmp/projectflow-uploads';
+export const mailProvider=process.env.EMAIL_PROVIDER||'smtp';
+if(!['smtp','postmark'].includes(mailProvider))throw new Error('EMAIL_PROVIDER must be smtp or postmark');
+export const mailConfigured=mailProvider==='postmark'?!!(process.env.POSTMARK_SERVER_TOKEN&&process.env.EMAIL_FROM):!!(process.env.SMTP_HOST&&process.env.SMTP_FROM);
+if(production&&process.env.SMTP_TLS_MODE==='plain')throw new Error('Plain SMTP is forbidden in production. Use starttls or tls.');

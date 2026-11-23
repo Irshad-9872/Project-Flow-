@@ -1,0 +1,63 @@
+services:
+  app:
+    image: projectflow:3.0.0-rc.2
+    build: .
+    ports:
+      - '127.0.0.1:${APP_PORT:-8080}:3000'
+    environment:
+      APP_ENV: development
+      APP_URL: ${APP_URL:-http://localhost:8080}
+      APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:?Run npm run setup}
+      PGHOST: db
+      PGUSER: projectflow
+      PGDATABASE: projectflow
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Run npm run setup}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:?Run npm run setup}
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
+      REGISTRATION_MODE: ${REGISTRATION_MODE:-invite}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-postmark}
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      POSTMARK_SERVER_TOKEN: ${POSTMARK_SERVER_TOKEN:-}
+      POSTMARK_MESSAGE_STREAM: ${POSTMARK_MESSAGE_STREAM:-outbound}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_TLS_MODE: ${SMTP_TLS_MODE:-starttls}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      BEDROCK_MODEL_ID: ${BEDROCK_MODEL_ID:-}
+      BEDROCK_ENDPOINT_URL: ${BEDROCK_ENDPOINT_URL:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+      UPLOAD_DIR: /data/uploads
+    volumes:
+      - uploads:/data/uploads
+    depends_on:
+      db: {condition: service_healthy}
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ['/tmp:rw,noexec,nosuid,size=64m']
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: projectflow
+      POSTGRES_USER: projectflow
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run npm run setup}
+    volumes: ['postgres_data:/var/lib/postgresql/data']
+    healthcheck:
+      test: ['CMD-SHELL','pg_isready -U projectflow -d projectflow']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  mailpit:
+    image: axllent/mailpit:v1.27
+    profiles: [mail-test]
+    ports: ['127.0.0.1:8025:8025']
+volumes:
+  postgres_data:
+  uploads:

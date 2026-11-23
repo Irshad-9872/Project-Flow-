@@ -1,0 +1,3 @@
+import {context} from 'esbuild';import {mkdir,writeFile} from 'node:fs/promises';
+await mkdir('build/client/assets',{recursive:true});await writeFile('build/client/index.html','<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>ProjectFlow</title><link rel="stylesheet" href="/assets/app.css"></head><body><div id="root"></div><script type="module" src="/assets/app.js"></script></body></html>');
+const ctx=await context({entryPoints:['client/main.tsx'],bundle:true,outfile:'build/client/assets/app.js',jsx:'automatic',format:'esm',sourcemap:true,define:{'process.env.NODE_ENV':'"development"'}});await ctx.watch();console.log('Watching frontend. Open http://localhost:3000.');

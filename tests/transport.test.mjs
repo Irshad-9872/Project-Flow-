@@ -1,0 +1,2 @@
+import test from 'node:test';import assert from 'node:assert/strict';
+test('webhook address filtering blocks local, metadata and private destinations',async()=>{const {publicAddress}=await import('../build/server/integrations.js');for(const address of ['127.0.0.1','10.0.0.1','172.16.0.1','192.168.0.1','169.254.169.254','100.64.0.1','0.0.0.0','::1','::ffff:127.0.0.1','fe80::1','fc00::1','ff02::1'])assert.equal(publicAddress(address),false,address);assert.equal(publicAddress('8.8.8.8'),true);assert.equal(publicAddress('2606:4700:4700::1111'),true)});
