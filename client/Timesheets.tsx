@@ -16,6 +16,7 @@ const dayObject=(day:string)=>new Date(day+'T00:00:00Z');
 function offset(day:string,days:number){const d=dayObject(day);d.setUTCDate(d.getUTCDate()+days);return d.toISOString().slice(0,10)}
 function currentWeek(){const d=new Date();const day=[d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-');return offset(day,-((d.getDay()+6)%7))}
 const weekLabel=new Intl.DateTimeFormat('en-US',{month:'short',day:'numeric',year:'numeric',timeZone:'UTC'});
+const weekPill=new Intl.DateTimeFormat('en-GB',{day:'numeric',month:'short',timeZone:'UTC'});
 const hoursText=(hours:number)=>hours.toFixed(2);
 const rounded=(hours:number)=>Math.round(hours*100)/100;
 function groupEntries(entries:Entry[],week:string){
@@ -78,7 +79,7 @@ export function Timesheets({request,clients,projects,issues,user,refresh}:{reque
   const billable=rounded(rows.reduce((sum,row)=>sum+row.cells.reduce((hours,cell)=>hours+billableHours(row,cell),0),0));
   const utilization=total?Math.round(billable/total*100):0;
   const variance=rounded(total-40);
-  const status=sheet?.status==='rejected'?'Returned for changes':sheet?.status==='submitted'?'Submitted':sheet?.status==='approved'?'Approved':'Draft';
+  const status=sheet?.status==='rejected'?'Returned for changes':sheet?.status==='submitted'?'Submitted \u2014 Waiting for approval':sheet?.status==='approved'?'Approved':'Draft';
   const canLog=(project:Project)=>project.clientId!==null&&project.accessRole!=='viewer';
   const selectable=projects.filter(canLog);
   async function load(){setMine(await request<Sheet[]>('/timesheets'));if(manager)setQueue(await request<Sheet[]>('/timesheets?scope=review'))}
@@ -165,15 +166,12 @@ export function Timesheets({request,clients,projects,issues,user,refresh}:{reque
     </form>}
     <section className="panel">
       <div className="tablewrap"><table className="table ts-grid">
-        <thead><tr><th>Project / Client</th><th>Task / Activity</th><th>Bill</th>{days.map((date,day)=><th className={day===0?'ts-week-start':day>=5?'ts-weekend':''} key={date}>{weekDays[day]}<br/>{date.slice(8)}</th>)}<th>Total</th><th aria-label="Row actions"/></tr></thead>
+        <thead><tr><th>Project / Client</th><th>Task / Activity</th>{days.map((date,day)=><th className={day===0?'ts-week-start':day>=5?'ts-weekend':''} key={date}>{weekDays[day]}<br/>{date.slice(8)}</th>)}<th>Total</th><th aria-label="Row actions"/></tr></thead>
         <tbody>{rows.map((row,index)=>{
           const rowTotal=rounded(row.cells.reduce((sum,cell)=>sum+Number(cell.hours),0));
-          const bill=rounded(row.cells.reduce((sum,cell)=>sum+billableHours(row,cell),0));
-          const pressed=row.billable??(bill>0&&bill===rowTotal);
           return <tr key={identity(row)}>
             <td><strong>{row.projectName}</strong><small>{row.clientName||'Unassigned client'}</small></td>
             <td>{row.task}<small>{row.issue}</small></td>
-            <td><button disabled={readOnly} className={pressed?'ts-bill':''} aria-pressed={bill>0&&bill<rowTotal?'mixed':pressed} aria-label={'Billable '+row.task} onClick={()=>setRows(rows.map((r,i)=>i===index?{...r,billable:!pressed}:r))}>$</button></td>
             {row.cells.map((cell,day)=><td className={'ts-cell '+(day>=5?'ts-weekend':'')} key={days[day]}>
               <input type="number" step="0.01" min="0" max="24" inputMode="decimal" aria-label={row.task+' '+days[day]+' hours'} placeholder="0.00" disabled={readOnly} value={cell.hours} onChange={e=>updateCell(index,day,{hours:e.target.value})} onKeyDown={e=>{
                 if(e.key!=='Enter')return;
@@ -187,7 +185,7 @@ export function Timesheets({request,clients,projects,issues,user,refresh}:{reque
             <td><strong>{hoursText(rowTotal)}</strong></td><td>{!locked&&<button disabled={readOnly} aria-label={'Remove '+row.task} onClick={()=>{setRows(rows.filter((_,i)=>i!==index));setNote(null)}}>×</button>}</td>
           </tr>;
         })}</tbody>
-        <tfoot><tr><th colSpan={3}>Daily totals <small>8.0h target/day</small></th>{daily.map((value,i)=><td key={days[i]}><span className={value>12?'ts-warning':value>=8?'ts-bill':''}>{hoursText(value)}</span></td>)}<td><strong>{hoursText(total)}</strong></td><td/></tr></tfoot>
+        <tfoot><tr><th colSpan={2}>Daily totals <small>8.0h target/day</small></th>{daily.map((value,i)=><td key={days[i]}><span className={value>12?'ts-warning':value>=8?'ts-bill':''}>{hoursText(value)}</span></td>)}<td><strong>{hoursText(total)}</strong></td><td/></tr></tfoot>
       </table></div>
       {!rows.length&&!loading&&<div className="empty">No time entries this week.</div>}
       <div className="ts-footer"><span>≥ 8h target met · &gt; 12h daily warning · ▲ cell note</span>
@@ -196,7 +194,7 @@ export function Timesheets({request,clients,projects,issues,user,refresh}:{reque
         <button className="primary" disabled={readOnly||!total} onClick={()=>void run(async()=>{await save();await request('/timesheets','POST',{week});await load();await refresh();setMessage('Week submitted')})}>Submit this week</button>
       </div>
     </section>
-    <div className="panel"><div className="panelhead"><h2>My submissions</h2></div>{mine.map(s=><div className="resource" key={s.id}><div>{s.week_start}<small>{s.status} · {s.hours} h</small></div><button disabled={busy} onClick={()=>selectWeek(s.week_start)}>View my week</button></div>)}{!mine.length&&<div className="empty">No timesheets submitted yet.</div>}</div>
+    <div className="panel"><div className="panelhead"><h2>My submissions</h2></div>{mine.filter(s=>s.status==='approved').map(s=><div key={'notif-'+s.id} className="ts-approval-notif" role="status"><span className="ts-notif-icon">🎉</span><div><strong>Timesheet approved!</strong><p>Your timesheet for <b>{weekPill.formatRange(dayObject(s.week_start),dayObject(offset(s.week_start,6)))}</b> has been approved by your manager.</p></div></div>)}{mine.map(s=><div className="ts-submission" key={s.id}><div className="ts-subweek"><span className="ts-sublabel">Week</span><span className="ts-weekpill">📅 {weekPill.formatRange(dayObject(s.week_start),dayObject(offset(s.week_start,6)))}</span></div><div className="ts-subhours"><strong>{hoursText(s.hours)} h</strong><small className={'ts-status-badge ts-status-'+s.status}>{s.status==='rejected'?'Returned for changes':s.status==='approved'?'✓ Approved':s.status==='submitted'?'⏳ Waiting for approval':'Draft'}</small></div><div className="ts-subactions"><button disabled={busy} onClick={()=>selectWeek(s.week_start)}>View my week</button><button className="primary" disabled={busy||s.status!=='rejected'} title={s.status==='rejected'?'Resubmit this week':'Already submitted'} onClick={()=>void run(async()=>{await request('/timesheets','POST',{week:s.week_start});await load();await refresh();setMessage('Week submitted')})}>Submit</button></div></div>)}{!mine.length&&<div className="empty">No timesheets submitted yet.</div>}</div>
     {manager&&<section className="panel" aria-label="Timesheet approval queue">
       <div className="panelhead"><h2>Timesheet approval queue <small>{queue.length} awaiting review</small></h2><button disabled={busy} onClick={()=>void run(load)}>Refresh queue</button></div>
       {queue.map(s=><div className="resource" key={s.id}><div>{s.name}<small>{s.week_start} · {s.hours} h</small></div><button disabled={busy} onClick={()=>void run(async()=>setReview(await request<Review>('/timesheets/'+s.id)))}>Review timesheet</button></div>)}

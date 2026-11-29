@@ -42,7 +42,7 @@
 .ts-grid :is(th,td) { border-right: 1px solid var(--ts-line); border-bottom: 1px solid var(--ts-line); padding: 10px 8px; }
 .ts-grid th:first-child { width: 17%; }
 .ts-grid thead th:nth-child(2) { width: 17%; }
-.ts-grid thead th:nth-child(3), .ts-grid thead th:last-child { width: 44px; }
+.ts-grid thead th:last-child { width: 44px; }
 .ts-grid thead th:nth-child(n+3), .ts-grid td:nth-child(n+3), .ts-grid tfoot td { text-align: center; }
 .ts-grid thead th, .ts-grid tfoot, .ts-grid .ts-weekend { background: var(--ts-soft); }
 .ts-grid td:first-child, .ts-grid td:nth-child(2) { overflow-wrap: anywhere; }
@@ -65,3 +65,11 @@
 .timesheet .ts-grid th { color: var(--ts-ink); }
 .timesheet .ts-grid .ts-week-start { border-bottom: 2px solid var(--ts-accent); color: var(--ts-accent); }
 .timesheet .ts-grid tbody tr { cursor: default; }
+.ts-submission { display: flex; align-items: center; gap: 18px; padding: 14px 4px; border-bottom: 1px solid var(--ts-line); }
+.ts-subweek { display: flex; flex-direction: column; gap: 6px; }
+.ts-sublabel { font-size: 11px; letter-spacing: .4px; text-transform: uppercase; color: var(--ts-muted); }
+.ts-weekpill { display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--ts-line); border-radius: 8px; padding: 7px 12px; font-size: 14px; white-space: nowrap; }
+.ts-subhours { display: flex; flex-direction: column; margin-left: auto; text-align: right; }
+.ts-subhours small { color: var(--ts-muted); }
+.ts-subactions { display: flex; gap: 8px; }
+.timesheet, .timesheet * { font-weight: 700 !important; }

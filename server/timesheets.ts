@@ -154,12 +154,4 @@ timesheets.post('/timesheets',async(req,res)=>{
     await audit(c,req,'timesheet_submitted',String(r.rows[0].id));
   });res.status(201).json({ok:true});
 });
-timesheets.patch('/timesheets/:id',async(req,res)=>{
-  if(!['admin','manager'].includes(req.user!.role))fail('Manager permission required',403);
-  const f=z.object({status:z.enum(['approved','rejected']),notes:z.string().max(1000).default('')}).parse(req.body);
-  await transaction(async c=>{
-    const r=await c.query("UPDATE timesheet_submissions SET status=$1,notes=$2,reviewer_id=$3 WHERE id=$4 AND status='submitted' AND user_id<>$3 AND user_id IN (SELECT id FROM auth_users WHERE organization_id=$5) RETURNING id",[f.status,f.notes,req.user!.id,req.params.id,req.user!.organizationId]);
-    if(!r.rowCount)fail('Submission unavailable or you cannot approve your own timesheet',409);
-    await audit(c,req,'timesheet_'+f.status,String(r.rows[0].id));
-  });res.json({ok:true});
-});
+timesheets.patch('/timesheets/:id',async(req,res)=>{if(!['admin','manager'].includes(req.user!.role))fail('Manager permission required',403);const f=z.object({status:z.enum(['approved','rejected']),notes:z.string().max(1000).default('')}).parse(req.body);await transaction(async c=>{const r=await c.query("UPDATE timesheet_submissions SET status=$1,notes=$2,reviewer_id=$3 WHERE id=$4 AND status='submitted' AND user_id<>$3 AND user_id IN (SELECT id FROM auth_users WHERE organization_id=$5) RETURNING id,user_id,to_char(week_start,'YYYY-MM-DD') AS week_start",[f.status,f.notes,req.user!.id,req.params.id,req.user!.organizationId]);if(!r.rowCount)fail('Submission unavailable or you cannot approve your own timesheet',409);await audit(c,req,'timesheet_'+f.status,String(r.rows[0].id));if(f.status==='approved'){const row=r.rows[0];const weekEnd=new Date(row.week_start+'T00:00:00Z');weekEnd.setUTCDate(weekEnd.getUTCDate()+6);const endStr=weekEnd.toISOString().slice(0,10);const msg='Your timesheet for '+row.week_start+' — '+endStr+' has been approved ✓';await c.query('INSERT INTO activity(action,project_id,actor_id,organization_id) VALUES($1,NULL,$2,(SELECT organization_id FROM auth_users WHERE id=$2))',[msg,row.user_id]);await c.query('INSERT INTO notifications(user_id,project_id,issue_id,title,body) VALUES($1,NULL,NULL,$2,$3)',[row.user_id,'Timesheet approved',msg]);await c.query("SELECT pg_notify('projectflow_events',$1)",[JSON.stringify({organizationId:req.user!.organizationId})])}});res.json({ok:true})});
