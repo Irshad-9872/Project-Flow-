@@ -142,9 +142,10 @@ async function main() {
       return `Created private project ${projectKey} ("${projectName}")`;
     });
 
-    // 3. RM Rohit opens project Board & assigns Manish, Aditya, Gagandeep using Assign Users modal
-    await step('UI-03', 'Rohit opens project Board & assigns Manish, Aditya, Gagandeep via Assign Users modal', 'Rohit Jain (RM)', async () => {
+    // 3. RM Rohit opens Project Plan -> Open Board & assigns Manish, Aditya, Gagandeep using Assign Users modal
+    await step('UI-03', 'Rohit opens Project Plan -> Board & assigns Manish, Aditya, Gagandeep via Assign Users modal', 'Rohit Jain (RM)', async () => {
       await pRohit.locator('.projectrow').filter({ hasText: projectName }).click();
+      await pRohit.getByRole('button', { name: 'Open Board →', exact: true }).click();
       await pRohit.locator('.toolbar-assign-btn').waitFor({ state: 'visible', timeout: 10000 });
       await pRohit.locator('.toolbar-assign-btn').click();
 

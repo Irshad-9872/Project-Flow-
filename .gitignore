@@ -6,3 +6,4 @@ build/
 backups/
 *.tar.gz
 *.zip
+.claude

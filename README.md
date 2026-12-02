@@ -13,7 +13,7 @@ node scripts/setup.mjs
 docker compose up --build -d
 ```
 
-Open http://localhost:8080. Username: `admin`. Read `BOOTSTRAP_ADMIN_PASSWORD` from your local `.env`; setup generates it and never prints it. The first login requires a password change. Registration defaults to invitations. An administrator can invite users after configuring email. The development-only fallback `admin/admin` applies only when no bootstrap password was supplied; production rejects that weak default.
+Open http://localhost:8080. Username: `admin`. Read `BOOTSTRAP_ADMIN_PASSWORD` from your local `.env`; setup generates it and never prints it. The first login requires a password change. Local development sets `REGISTRATION_MODE=open` so teammates can also register new accounts directly from the **Create account** tab (12+ character password), and seeds the team accounts (`rohit`, `gagandeep`, `irshad`, `gaurav.chaurasia`, `gaurav.chauhan`, `nawaz`, `manish`, `aditya`, `rishi`) with password `ProjectFlow@26`. Production defaults to `invite`-only registration without seeded team accounts.
 
 ```sh
 docker compose ps
