@@ -28,9 +28,9 @@ Razorpay: `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, `
 
 Use sandbox keys first. Verify successful checkout, renewal, failure, cancellation, duplicate webhook and seat limits with each real provider. Signatures are mandatory. `BILLING_ENFORCE=false` permits workspace use without paid billing during evaluation; enable it only after verifying your plans and webhook flow. Full tax, refund, proration and accounting workflows remain managed in the provider dashboard.
 
-## OIDC SSO
+## Microsoft Entra ID (MSAL) SSO
 
-Set `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, and `OIDC_ORGANIZATION_ID` (default 1). Register the exact callback `https://YOUR_DOMAIN/api/v1/auth/sso/callback`; grant openid/email/profile. The issuer must supply a verified email claim. Accounts must already be invited/verified in the designated organization. One issuer is configured per deployment. MFA remains enforced for administrators.
+Single Sign-On uses `@azure/msal-node` with Authorization Code + PKCE alongside standard username/password login. Set `MSAL_CLIENT_ID`, `MSAL_TENANT_ID` (your Azure AD tenant ID, or `common` / `organizations`), and `MSAL_CLIENT_SECRET` (optional for public PKCE clients), plus optional `MSAL_ORGANIZATION_ID` (default `1`) and `MSAL_AUTO_PROVISION` (`true`/`false`, defaults to enabled when `REGISTRATION_MODE=open`). Register the exact Web redirect URI `http://localhost:8080/api/v1/auth/sso/callback` (or `https://YOUR_DOMAIN/api/v1/auth/sso/callback` in production). Existing workspace users whose email matches their Microsoft email are automatically linked on first SSO sign-in and can continue signing in with either Username/Password or **Sign in with SSO**. Legacy `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, and `OIDC_ISSUER_URL` environment variables also work as fallbacks. MFA remains enforced for administrators when enabled.
 
 ## Outgoing webhooks and REST
 
