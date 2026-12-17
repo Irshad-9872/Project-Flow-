@@ -3,7 +3,7 @@ import type {Client,Issue,Project,Worklog} from './types';
 import './timesheets.css';
 
 type Requester=<T>(path:string,method?:string,body?:unknown)=>Promise<T>;
-interface Sheet{id:number;name:string;week_start:string;status:'submitted'|'approved'|'rejected';notes:string;hours:number}
+interface Sheet{id:number;name:string;week_start:string;status:'submitted'|'approved'|'rejected';notes:string;hours:number;notif_dismissed?:boolean;approved_at?:string|null;created_at?:string}
 interface Entry extends Worklog{project:string;clientId:number|null;clientName:string|null;projectName:string;task:string;billable:boolean}
 interface Review extends Sheet{entries:Entry[]}
 interface WeekData{entries:Entry[];revision:string}
@@ -82,6 +82,13 @@ export function Timesheets({request,clients,projects,issues,user,refresh}:{reque
   const status=sheet?.status==='rejected'?'Returned for changes':sheet?.status==='submitted'?'Submitted \u2014 Waiting for approval':sheet?.status==='approved'?'Approved':'Draft';
   const canLog=(project:Project)=>project.clientId!==null&&project.accessRole!=='viewer';
   const selectable=projects.filter(canLog);
+  const unassignedProjects=projects.filter(p=>p.clientId===null&&p.accessRole!=='viewer');
+  const twoWeeksAgoMs=Date.now()-14*24*60*60*1000;
+  const activeApprovalNotifs=mine.filter(s=>{
+    if(s.status!=='approved'||s.notif_dismissed)return false;
+    const weekEndMs=dayObject(offset(s.week_start,6)).getTime()+86400_000;
+    return weekEndMs>=twoWeeksAgoMs;
+  });
   async function load(){setMine(await request<Sheet[]>('/timesheets'));if(manager)setQueue(await request<Sheet[]>('/timesheets?scope=review'))}
   useEffect(()=>{void load().catch(e=>setError(e.message))},[user.id]);
   useEffect(()=>{
@@ -154,6 +161,7 @@ export function Timesheets({request,clients,projects,issues,user,refresh}:{reque
       <label>Task<select aria-label="Task" required disabled={!projectId} value={taskId} onChange={e=>setTaskId(e.target.value)}><option value="">Select task</option>{issues.filter(i=>i.project===projectId).map(i=><option key={i.id} value={i.id}>{i.id} · {i.title}</option>)}</select></label>
       <button className="primary" disabled={!taskId}>Add task</button><button type="button" onClick={()=>setAdding(false)}>Cancel</button>
       {!selectable.length&&<p>Assign a project to a client and add a task to start logging time.</p>}
+      {selectable.length>0&&unassignedProjects.length>0&&<p style={{fontSize:12,color:'#6b5a8e'}}>Note: {unassignedProjects.map(p=>p.name).join(', ')} {unassignedProjects.length===1?'is':'are'} not linked to a client yet — assign a client on the Projects page to log time against {unassignedProjects.length===1?'it':'them'}.</p>}
     </form>}
     <div className="ts-stats">
       <section className="panel"><h2>Total hours <small>{Math.round(total/40*100)}%</small></h2><strong>{hoursText(total)}</strong> <span>/ 40.00 hrs</span><progress value={Math.min(total,40)} max={40} aria-label="Weekly hours target"/></section>
@@ -194,7 +202,7 @@ export function Timesheets({request,clients,projects,issues,user,refresh}:{reque
         <button className="primary" disabled={readOnly||!total} onClick={()=>void run(async()=>{await save();await request('/timesheets','POST',{week});await load();await refresh();setMessage('Week submitted')})}>Submit this week</button>
       </div>
     </section>
-    <div className="panel"><div className="panelhead"><h2>My submissions</h2></div>{mine.filter(s=>s.status==='approved').map(s=><div key={'notif-'+s.id} className="ts-approval-notif" role="status"><span className="ts-notif-icon">🎉</span><div><strong>Timesheet approved!</strong><p>Your timesheet for <b>{weekPill.formatRange(dayObject(s.week_start),dayObject(offset(s.week_start,6)))}</b> has been approved by your manager.</p></div></div>)}{mine.map(s=><div className="ts-submission" key={s.id}><div className="ts-subweek"><span className="ts-sublabel">Week</span><span className="ts-weekpill">📅 {weekPill.formatRange(dayObject(s.week_start),dayObject(offset(s.week_start,6)))}</span></div><div className="ts-subhours"><strong>{hoursText(s.hours)} h</strong><small className={'ts-status-badge ts-status-'+s.status}>{s.status==='rejected'?'Returned for changes':s.status==='approved'?'✓ Approved':s.status==='submitted'?'⏳ Waiting for approval':'Draft'}</small></div><div className="ts-subactions"><button disabled={busy} onClick={()=>selectWeek(s.week_start)}>View my week</button><button className="primary" disabled={busy||s.status!=='rejected'} title={s.status==='rejected'?'Resubmit this week':'Already submitted'} onClick={()=>void run(async()=>{await request('/timesheets','POST',{week:s.week_start});await load();await refresh();setMessage('Week submitted')})}>Submit</button></div></div>)}{!mine.length&&<div className="empty">No timesheets submitted yet.</div>}</div>
+    <div className="panel"><div className="panelhead"><h2>My submissions</h2>{activeApprovalNotifs.length>0&&<button type="button" className="textbtn" disabled={busy} onClick={()=>void run(async()=>{await request('/timesheets/dismiss-notifications','POST');await load();await refresh()})}>Clear notifications</button>}</div>{activeApprovalNotifs.map(s=><div key={'notif-'+s.id} className="ts-approval-notif" role="status"><span className="ts-notif-icon">🎉</span><div className="ts-notif-body"><strong>Timesheet approved!</strong><p>Your timesheet for <b>{weekPill.formatRange(dayObject(s.week_start),dayObject(offset(s.week_start,6)))}</b> has been approved by your manager.</p></div><button type="button" className="ts-notif-close" aria-label={`Remove notification for ${s.week_start}`} title="Remove notification" disabled={busy} onClick={()=>void run(async()=>{await request('/timesheets/'+s.id+'/dismiss-notification','POST');await load();await refresh()})}>×</button></div>)}{mine.map(s=><div className="ts-submission" key={s.id}><div className="ts-subweek"><span className="ts-sublabel">Week</span><span className="ts-weekpill">📅 {weekPill.formatRange(dayObject(s.week_start),dayObject(offset(s.week_start,6)))}</span></div><div className="ts-subhours"><strong>{hoursText(s.hours)} h</strong><small className={'ts-status-badge ts-status-'+s.status}>{s.status==='rejected'?'Returned for changes':s.status==='approved'?'✓ Approved':s.status==='submitted'?'⏳ Waiting for approval':'Draft'}</small></div><div className="ts-subactions"><button disabled={busy} onClick={()=>selectWeek(s.week_start)}>View my week</button><button className="primary" disabled={busy||s.status!=='rejected'} title={s.status==='rejected'?'Resubmit this week':'Already submitted'} onClick={()=>void run(async()=>{await request('/timesheets','POST',{week:s.week_start});await load();await refresh();setMessage('Week submitted')})}>Submit</button></div></div>)}{!mine.length&&<div className="empty">No timesheets submitted yet.</div>}</div>
     {manager&&<section className="panel" aria-label="Timesheet approval queue">
       <div className="panelhead"><h2>Timesheet approval queue <small>{queue.length} awaiting review</small></h2><button disabled={busy} onClick={()=>void run(load)}>Refresh queue</button></div>
       {queue.map(s=><div className="resource" key={s.id}><div>{s.name}<small>{s.week_start} · {s.hours} h</small></div><button disabled={busy} onClick={()=>void run(async()=>setReview(await request<Review>('/timesheets/'+s.id)))}>Review timesheet</button></div>)}

@@ -28,6 +28,7 @@ export interface ImportedDeliverable{
   dueDate?:string|null;
   predecessor?:string;
   ownerResource?:string;
+  visibleStatuses?:string[];
   tasks:ImportedTask[];
 }
 
@@ -43,6 +44,7 @@ export interface ImportedPhase{
   durationDays?:number|null;
   predecessor?:string;
   ownerResource?:string;
+  visibleStatuses?:string[];
   colorHex?:string;
   deliverables:ImportedDeliverable[];
 }
@@ -210,7 +212,13 @@ function parseRows(sheetXml:string,sst:string[],maxCols=14):{rowNum:number;cells
   return rows;
 }
 
-function findTargetSheetPath(entries:Map<string,Buffer>):{sheetPath:string;sheetName:string}{
+interface WorkbookSheetInfo{
+  name:string;
+  path:string;
+  visible:boolean;
+}
+
+function listWorkbookSheets(entries:Map<string,Buffer>):WorkbookSheetInfo[]{
   const wbXml=entries.get('xl/workbook.xml')?.toString('utf8')||'';
   const relsXml=entries.get('xl/_rels/workbook.xml.rels')?.toString('utf8')||'';
   const relMap=new Map<string,string>();
@@ -224,7 +232,7 @@ function findTargetSheetPath(entries:Map<string,Buffer>):{sheetPath:string;sheet
     }
   }
   const sheetRegex=/<sheet\b([^>]*)/g;
-  const candidates:{name:string;path:string;visible:boolean}[]=[];
+  const candidates:WorkbookSheetInfo[]=[];
   while((m=sheetRegex.exec(wbXml))!==null){
     const name=decodeXml(/\bname="([^"]+)"/.exec(m[1])?.[1]||'Sheet1');
     const rid=/\br:id="([^"]+)"/.exec(m[1])?.[1]||'';
@@ -232,12 +240,83 @@ function findTargetSheetPath(entries:Map<string,Buffer>):{sheetPath:string;sheet
     const path=relMap.get(rid)||'xl/worksheets/sheet1.xml';
     if(entries.has(path))candidates.push({name,path,visible:state==='visible'});
   }
+  return candidates;
+}
+
+function findTargetSheetPath(entries:Map<string,Buffer>):{sheetPath:string;sheetName:string;sheets:WorkbookSheetInfo[]}{
+  const candidates=listWorkbookSheets(entries);
   const preferred=candidates.find(c=>/^wbs$/i.test(c.name.trim()))
     ||candidates.find(c=>/\bwbs\b|delivery\s*plan|project\s*schedule|sap\s*activate/i.test(c.name))
     ||candidates.find(c=>c.visible)
     ||candidates[0];
   if(!preferred)throw new Error('No readable worksheet found in Excel file');
-  return {sheetPath:preferred.path,sheetName:preferred.name};
+  return {sheetPath:preferred.path,sheetName:preferred.name,sheets:candidates};
+}
+
+function appendUniqueStatus(target:string[],raw:string){
+  for(const part of raw.split(/[,;|]+/).map(s=>s.trim()).filter(Boolean)){
+    if(!target.some(existing=>existing.toLowerCase()===part.toLowerCase())){
+      target.push(part.slice(0,60));
+    }
+  }
+}
+
+function parseWbsStatusMap(entries:Map<string,Buffer>,sst:string[],sheets:WorkbookSheetInfo[],primarySheetPath:string):Map<string,string[]>{
+  const statusMap=new Map<string,string[]>();
+  const secondary=sheets
+    .filter(s=>s.path!==primarySheetPath)
+    .sort((a,b)=>{
+      const aScore=/^(sheet1|status(es)?|workflow)$/i.test(a.name.trim())?0:1;
+      const bScore=/^(sheet1|status(es)?|workflow)$/i.test(b.name.trim())?0:1;
+      return aScore-bScore;
+    });
+
+  for(const s of secondary){
+    const xml=entries.get(s.path)?.toString('utf8');
+    if(!xml)continue;
+    const rows=parseRows(xml,sst,10);
+    if(!rows.length)continue;
+
+    let colWbs=-1;
+    let colStatus=-1;
+    let headerRowNum=0;
+    for(const r of rows.slice(0,10)){
+      const entriesList=[...r.cells.entries()];
+      const wCol=entriesList.find(([,v])=>/^wbs(\s*id)?$/i.test(v.trim()));
+      const sCol=entriesList.find(([,v])=>/^(status(es)?|board\s*status(es)?)$/i.test(v.trim()));
+      if(wCol&&sCol){
+        colWbs=wCol[0];
+        colStatus=sCol[0];
+        headerRowNum=r.rowNum;
+        break;
+      }
+    }
+
+    if(headerRowNum>0){
+      for(const r of rows){
+        if(r.rowNum<=headerRowNum)continue;
+        const wbs=(r.cells.get(colWbs)||'').trim();
+        const st=(r.cells.get(colStatus)||'').trim();
+        if(!wbs||!st||!/^\d+(?:\.\d+)*$/.test(wbs))continue;
+        const list=statusMap.get(wbs)||[];
+        appendUniqueStatus(list,st);
+        if(list.length)statusMap.set(wbs,list);
+      }
+    }else{
+      // Support headerless 2-column sheets (e.g. Sheet1: Col A = 1.1, Col B = In progress)
+      for(const r of rows){
+        const entriesList=[...r.cells.entries()].sort((a,b)=>a[0]-b[0]);
+        if(entriesList.length<2)continue;
+        const wbs=entriesList[0][1].trim();
+        const st=entriesList[1][1].trim();
+        if(!/^\d+(?:\.\d+)+$/.test(wbs)||!st)continue;
+        const list=statusMap.get(wbs)||[];
+        appendUniqueStatus(list,st);
+        if(list.length)statusMap.set(wbs,list);
+      }
+    }
+  }
+  return statusMap;
 }
 
 function parseIntOpt(s:string|undefined):number|null{
@@ -247,9 +326,9 @@ function parseIntOpt(s:string|undefined):number|null{
   return Math.round(n);
 }
 
-function parseWbsSheet(rows:{rowNum:number;cells:Map<number,string>}[],title:string,templateName:string):ImportedPlan|null{
+function parseWbsSheet(rows:{rowNum:number;cells:Map<number,string>}[],title:string,templateName:string,statusMap:Map<string,string[]>):ImportedPlan|null{
   let headerRowNum=0;
-  let colWbs=0,colTask=1,colPhase=2,colStartWk=3,colEndWk=4,colDur=5,colStartDate=6,colEndDate=7,colPred=8,colOwner=9;
+  let colWbs=0,colTask=1,colPhase=2,colStartWk=3,colEndWk=4,colDur=5,colStartDate=6,colEndDate=7,colPred=8,colOwner=9,colStatuses=-1;
 
   for(const r of rows){
     const entriesList=[...r.cells.entries()];
@@ -269,6 +348,7 @@ function parseWbsSheet(rows:{rowNum:number;cells:Map<number,string>}[],title:str
       colEndDate=entriesList.find(([,v])=>/^end\s*date$/i.test(v))?.[0]??colStartDate+1;
       colPred=entriesList.find(([,v])=>/predecessor/i.test(v))?.[0]??colEndDate+1;
       colOwner=entriesList.find(([,v])=>/owner|resource/i.test(v))?.[0]??colPred+1;
+      colStatuses=entriesList.find(([,v])=>/^(status(es)?|workflow\s*status(es)?)$/i.test(v))?.[0]??-1;
       break;
     }
   }
@@ -295,6 +375,15 @@ function parseWbsSheet(rows:{rowNum:number;cells:Map<number,string>}[],title:str
     if(!detectedStartDate&&startDate)detectedStartDate=startDate;
     const predecessor=(r.cells.get(colPred)||'').trim().slice(0,200);
     const ownerResource=(r.cells.get(colOwner)||'').trim().slice(0,160);
+    const rowStatuses:string[]=[];
+    if(wbsRaw){
+      const fromSheet=statusMap.get(wbsRaw)||(wbsRaw.includes('.')?undefined:statusMap.get(`${wbsRaw}.0`));
+      if(fromSheet?.length)for(const st of fromSheet)appendUniqueStatus(rowStatuses,st);
+    }
+    if(colStatuses>=0){
+      const inline=(r.cells.get(colStatuses)||'').trim();
+      if(inline)appendUniqueStatus(rowStatuses,inline);
+    }
 
     const isZeroSummary=/^\d+\.0+$/.test(wbsRaw);
     const parts=wbsRaw.split('.').filter(Boolean);
@@ -315,6 +404,7 @@ function parseWbsSheet(rows:{rowNum:number;cells:Map<number,string>}[],title:str
         durationDays,
         predecessor,
         ownerResource,
+        ...(rowStatuses.length?{visibleStatuses:rowStatuses}:{}),
         deliverables:[],
       };
       phases.push(ph);
@@ -362,8 +452,10 @@ function parseWbsSheet(rows:{rowNum:number;cells:Map<number,string>}[],title:str
         ownerResource,
       });
     }else{
+      const dlWbs=wbsRaw||`${ph.wbsCode.replace(/\.0$/,'')}.${ph.deliverables.length+1}`;
+      const dlStatuses=rowStatuses.length?[...rowStatuses]:(statusMap.get(dlWbs)||undefined);
       ph.deliverables.push({
-        wbsCode:wbsRaw||`${ph.wbsCode.replace(/\.0$/,'')}.${ph.deliverables.length+1}`,
+        wbsCode:dlWbs,
         name:(taskName||`Deliverable ${wbsRaw}`).slice(0,160),
         workstream:phaseTag||ph.phaseTag||'',
         cleanCore:false,
@@ -376,6 +468,7 @@ function parseWbsSheet(rows:{rowNum:number;cells:Map<number,string>}[],title:str
         dueDate,
         predecessor,
         ownerResource,
+        ...(dlStatuses?.length?{visibleStatuses:[...dlStatuses]}:{}),
         tasks:[],
       });
     }
@@ -398,7 +491,8 @@ export function parseProjectPlanWorkbook(buffer:Buffer,filename='Imported Plan')
   const sst=entries.has('xl/sharedStrings.xml')
     ?parseSharedStrings(entries.get('xl/sharedStrings.xml')!.toString('utf8'))
     :[];
-  const {sheetPath}=findTargetSheetPath(entries);
+  const {sheetPath,sheets}=findTargetSheetPath(entries);
+  const statusMap=parseWbsStatusMap(entries,sst,sheets,sheetPath);
   const sheetXml=entries.get(sheetPath)!.toString('utf8');
   const rows=parseRows(sheetXml,sst,14);
 
@@ -412,7 +506,7 @@ export function parseProjectPlanWorkbook(buffer:Buffer,filename='Imported Plan')
   }
 
   const templateName=filename.replace(/\.(xlsm|xlsx)$/i,'').trim()||'WBS Excel Import';
-  const wbsPlan=parseWbsSheet(rows,title,templateName);
+  const wbsPlan=parseWbsSheet(rows,title,templateName,statusMap);
   if(wbsPlan)return wbsPlan;
 
   // Fallback for legacy SAP Activate L1/L2/L3 workbooks
@@ -666,6 +760,21 @@ function addCalDays(startIso:string,days:number):string{
   return d.toISOString().slice(0,10);
 }
 
+const SAMPLE_STATUS_PRESETS:string[][]=[
+  ['To do','In progress','In Review','Done'],
+  ['To do','In progress','Done'],
+  ['In progress','In Review','Done'],
+  ['To do','In Review','Done'],
+  ['In progress','Done'],
+];
+
+function defaultStatusesForDeliverable(wbsCode:string,seqIdx:number):string[]{
+  if(wbsCode==='1.1')return ['In progress','Done'];
+  if(wbsCode==='1.2')return ['To do','In progress','In Review','Done'];
+  if(wbsCode==='1.3')return ['To do','In Review','Done'];
+  return SAMPLE_STATUS_PRESETS[seqIdx%SAMPLE_STATUS_PRESETS.length];
+}
+
 export function buildSamplePlanXlsx(plan?:ImportedPlan):Buffer{
   const startBase=plan?.startDate||'2026-06-01';
   const title=plan?.title||'WORK BREAKDOWN STRUCTURE (WBS) - 3.5 MONTH DELIVERY PLAN';
@@ -674,9 +783,11 @@ export function buildSamplePlanXlsx(plan?:ImportedPlan):Buffer{
     ['WBS ID','Task / Deliverable','Phase','Start Wk','End Wk','Duration (Days)','Start Date','End Date','Predecessor','Owner / Resource'],
   ];
   const rowStyles:number[]=[1,1];
+  const statusSheetPairs:[string,string][]=[];
 
   const sourcePhases=plan?.phases||[];
   const phaseColorStyle=(idx:number)=>2+(idx%4);
+  let delivSeq=0;
 
   for(let pIdx=0;pIdx<sourcePhases.length;pIdx++){
     const ph=sourcePhases[pIdx];
@@ -718,6 +829,12 @@ export function buildSamplePlanXlsx(plan?:ImportedPlan):Buffer{
         dl.ownerResource||'',
       ]);
       rowStyles.push(0);
+
+      const stList=dl.visibleStatuses?.length?dl.visibleStatuses:defaultStatusesForDeliverable(dl.wbsCode,delivSeq);
+      delivSeq++;
+      for(const st of stList){
+        statusSheetPairs.push([dl.wbsCode,st]);
+      }
     }
   }
 
@@ -739,11 +856,17 @@ export function buildSamplePlanXlsx(plan?:ImportedPlan):Buffer{
     return `<row r="${rNum}">${cellsXml}</row>`;
   }).filter(Boolean).join('');
 
+  const sheet2RowsXml=statusSheetPairs.map(([wbsId,st],idx)=>{
+    const rNum=idx+1;
+    return `<row r="${rNum}"><c r="A${rNum}" t="inlineStr"><is><t>${xmlEsc(wbsId)}</t></is></c><c r="B${rNum}" t="inlineStr"><is><t>${xmlEsc(st)}</t></is></c></row>`;
+  }).join('');
+
   const sheetXml=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"><pane ySplit="2" topLeftCell="A3" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols><col min="1" max="1" width="10" customWidth="1"/><col min="2" max="2" width="58" customWidth="1"/><col min="3" max="3" width="14" customWidth="1"/><col min="4" max="6" width="14" customWidth="1"/><col min="7" max="8" width="14" customWidth="1"/><col min="9" max="9" width="22" customWidth="1"/><col min="10" max="10" width="28" customWidth="1"/></cols><sheetData>${sheetRowsXml}</sheetData><mergeCells count="1"><mergeCell ref="A1:J1"/></mergeCells></worksheet>`;
-  const contentTypes=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`;
+  const sheet2Xml=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="1" max="1" width="12" customWidth="1"/><col min="2" max="2" width="22" customWidth="1"/></cols><sheetData>${sheet2RowsXml}</sheetData></worksheet>`;
+  const contentTypes=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`;
   const rootRels=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`;
-  const wbXml=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="WBS" sheetId="1" r:id="rId1"/></sheets></workbook>`;
-  const wbRels=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`;
+  const wbXml=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="WBS" sheetId="1" r:id="rId1"/><sheet name="Sheet1" sheetId="2" r:id="rId2"/></sheets></workbook>`;
+  const wbRels=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`;
   const stylesXml=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="dd-mmm-yy"/></numFmts><fonts count="3"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="7"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF1F3864"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFBFBFBF"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FF9DC3E6"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFA9D18E"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFD966"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="11"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="0" fontId="2" fillId="3" borderId="0" xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="0" fontId="2" fillId="4" borderId="0" xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="0" fontId="2" fillId="5" borderId="0" xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="0" fontId="2" fillId="6" borderId="0" xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="164" fontId="2" fillId="3" borderId="0" xfId="0" applyFont="1" applyFill="1" applyNumberFormat="1"/><xf numFmtId="164" fontId="2" fillId="4" borderId="0" xfId="0" applyFont="1" applyFill="1" applyNumberFormat="1"/><xf numFmtId="164" fontId="2" fillId="5" borderId="0" xfId="0" applyFont="1" applyFill="1" applyNumberFormat="1"/><xf numFmtId="164" fontId="2" fillId="6" borderId="0" xfId="0" applyFont="1" applyFill="1" applyNumberFormat="1"/></cellXfs></styleSheet>`;
 
   return buildStoredZip([
@@ -753,5 +876,6 @@ export function buildSamplePlanXlsx(plan?:ImportedPlan):Buffer{
     {name:'xl/_rels/workbook.xml.rels',data:Buffer.from(wbRels,'utf8')},
     {name:'xl/styles.xml',data:Buffer.from(stylesXml,'utf8')},
     {name:'xl/worksheets/sheet1.xml',data:Buffer.from(sheetXml,'utf8')},
+    {name:'xl/worksheets/sheet2.xml',data:Buffer.from(sheet2Xml,'utf8')},
   ]);
 }

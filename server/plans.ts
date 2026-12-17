@@ -2,7 +2,7 @@ import {Router} from 'express';
 import multer from 'multer';
 import {z} from 'zod';
 import {transaction} from './db.js';
-import {access,audit,fail} from './security.js';
+import {access,audit,ensureProjectMembersForAssignees,fail} from './security.js';
 import {buildSamplePlanXlsx,parseProjectPlanWorkbook,type ImportedPlan} from './xlsxImport.js';
 import {WBS_DEFAULT_TEMPLATE} from './wbsDefaultTemplate.js';
 import type {PoolClient} from 'pg';
@@ -79,6 +79,52 @@ function normalizeVisibleStatuses(projectWorkflow:{states?:{name:string}[]}|unde
   const filtered=[...new Set(requested)].filter(s=>allowed.has(s));
   if(!filtered.length)fail('Select at least one valid workflow column',400);
   return valid.filter(s=>filtered.includes(s));
+}
+
+function inferWorkflowCategory(name:string):'todo'|'progress'|'review'|'done'{
+  const low=name.trim().toLowerCase();
+  if(/^(done|completed?|closed|resolved|sign(ed)?[\s-]*off)$/.test(low))return 'done';
+  if(/review|uat|qa|test|verify|approval|sign[\s-]*off/.test(low))return 'review';
+  if(/^(to\s*do|todo|open|backlog|new|planned|not\s*started|pending)$/.test(low))return 'todo';
+  return 'progress';
+}
+
+function collectMissingWorkflowStates(
+  workflow:{states?:{name:string}[]}|undefined,
+  tpl:ImportedPlan,
+):{name:string;category:'todo'|'progress'|'review'|'done'}[]{
+  const existing=(workflow?.states||[]).map(s=>s.name.toLowerCase());
+  const seen=new Set(existing);
+  const missing:{name:string;category:'todo'|'progress'|'review'|'done'}[]=[];
+  const check=(list?:string[])=>{
+    if(!list?.length)return;
+    for(const raw of list){
+      const trimmed=raw.trim().slice(0,40);
+      if(!trimmed)continue;
+      const low=trimmed.toLowerCase();
+      if(seen.has(low))continue;
+      seen.add(low);
+      missing.push({name:trimmed,category:inferWorkflowCategory(trimmed)});
+    }
+  };
+  for(const ph of tpl.phases){
+    check(ph.visibleStatuses);
+    for(const dl of ph.deliverables)check(dl.visibleStatuses);
+  }
+  return missing;
+}
+
+function resolveImportedVisibleStatuses(
+  workflow:{states?:{name:string}[]}|undefined,
+  requested?:string[],
+):string[]|null{
+  if(!requested?.length)return null;
+  const byLower=new Map((workflow?.states||[]).map(s=>[s.name.toLowerCase(),s.name]));
+  const mapped=requested
+    .map(r=>byLower.get(r.trim().toLowerCase())||r.trim().slice(0,40))
+    .filter(Boolean);
+  if(!mapped.length)return null;
+  return normalizeVisibleStatuses(workflow,mapped);
 }
 
 async function emitWorkspaceEvent(c:PoolClient,orgId:number,projectId:string){
@@ -187,7 +233,13 @@ async function populatePlanFromTemplate(
     if(!opts.replace)fail('Only one project plan is allowed per project',409);
     await c.query('DELETE FROM project_plans WHERE project_id=$1',[projectId]);
   }
-  const visibleStatuses=normalizeVisibleStatuses(workflow,(workflow?.states||[]).map((s:{name:string})=>s.name));
+  let activeWorkflow=workflow;
+  const missingStates=collectMissingWorkflowStates(activeWorkflow,tpl).slice(0,10);
+  if(missingStates.length){
+    const added=await appendWorkflowStatesSafely(c,projectId,missingStates);
+    activeWorkflow=added.workflow;
+  }
+  const visibleStatuses=normalizeVisibleStatuses(activeWorkflow,(activeWorkflow?.states||[]).map((s:{name:string})=>s.name));
   const startDate=opts.startDate||tpl.startDate||'2026-06-01';
   const planName=(opts.name||tpl.title||'WBS Delivery Plan').slice(0,120);
   const planRow=(await c.query(
@@ -214,8 +266,9 @@ async function populatePlanFromTemplate(
   let pSort=0;
   for(const ph of tpl.phases){
     pSort++;
+    const phVisible=resolveImportedVisibleStatuses(activeWorkflow,ph.visibleStatuses);
     const phRow=(await c.query(
-      'INSERT INTO project_phases(plan_id,project_id,wbs_code,name,phase_tag,description,start_date,due_date,start_week,end_week,duration_days,predecessor,owner_resource,sort) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id',
+      'INSERT INTO project_phases(plan_id,project_id,wbs_code,name,phase_tag,description,start_date,due_date,start_week,end_week,duration_days,predecessor,owner_resource,visible_statuses,sort) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id',
       [
         planRow.id,
         projectId,
@@ -230,6 +283,7 @@ async function populatePlanFromTemplate(
         ph.durationDays??null,
         ph.predecessor||'',
         ph.ownerResource||'',
+        phVisible,
         pSort,
       ]
     )).rows[0];
@@ -237,8 +291,9 @@ async function populatePlanFromTemplate(
     let dSort=0;
     for(const dl of ph.deliverables){
       dSort++;
+      const dlVisible=resolveImportedVisibleStatuses(activeWorkflow,dl.visibleStatuses);
       const dlRow=(await c.query(
-        'INSERT INTO project_deliverables(phase_id,project_id,wbs_code,name,description,workstream,clean_core,tags,day_number,start_week,end_week,duration_days,start_date,due_date,predecessor,owner_resource,sort) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id',
+        'INSERT INTO project_deliverables(phase_id,project_id,wbs_code,name,description,workstream,clean_core,tags,day_number,start_week,end_week,duration_days,start_date,due_date,predecessor,owner_resource,visible_statuses,sort) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id',
         [
           phRow.id,
           projectId,
@@ -256,6 +311,7 @@ async function populatePlanFromTemplate(
           dl.dueDate||null,
           dl.predecessor||'',
           dl.ownerResource||'',
+          dlVisible,
           dSort,
         ]
       )).rows[0];
@@ -511,6 +567,7 @@ plans.post('/phases/:id/deliverables',async(req,res)=>{
     const p=await access(c,req.user!,phase.project_id,false,true);
     const vis=f.visibleStatuses?normalizeVisibleStatuses(p.workflow,f.visibleStatuses):null;
     const assignees=f.assigneeIds?[...new Set(f.assigneeIds)]:[];
+    if(assignees.length)await ensureProjectMembersForAssignees(c,p,assignees);
     const sort=Number((await c.query('SELECT COALESCE(max(sort),0)+1 AS n FROM project_deliverables WHERE phase_id=$1',[phaseId])).rows[0].n);
     const major=String(phase.wbs_code||'').replace(/\.0+$/,'')||String(phase.sort||1);
     const wbsCode=f.wbsCode||`${major}.${sort}`;
@@ -540,6 +597,7 @@ plans.patch('/deliverables/:id',async(req,res)=>{
     const nextDue=f.dueDate===undefined?curDue:f.dueDate;
     if(nextStart&&nextDue&&nextDue<nextStart)fail('End date must be on or after start date',400);
     const nextAssignees=f.assigneeIds===undefined?(current.assignee_ids||[]):[...new Set(f.assigneeIds)];
+    if(f.assigneeIds!==undefined&&nextAssignees.length)await ensureProjectMembersForAssignees(c,p,nextAssignees);
     const row=(await c.query(
       'UPDATE project_deliverables SET wbs_code=$1,name=$2,description=$3,start_date=$4,due_date=$5,workstream=$6,clean_core=$7,tags=$8,assignee_ids=$9,day_number=$10,start_week=$11,end_week=$12,duration_days=$13,predecessor=$14,owner_resource=$15,visible_statuses=$16 WHERE id=$17 RETURNING id,phase_id AS "phaseId",project_id AS "projectId",wbs_code AS "wbsCode",name,description,to_char(start_date,\'YYYY-MM-DD\') AS "startDate",to_char(due_date,\'YYYY-MM-DD\') AS "dueDate",workstream,clean_core AS "cleanCore",tags,assignee_ids AS "assigneeIds",day_number AS "dayNumber",start_week AS "startWeek",end_week AS "endWeek",duration_days AS "durationDays",predecessor,owner_resource AS "ownerResource",issue_id AS "issueId",sort,visible_statuses AS "visibleStatuses"',
       [
@@ -614,9 +672,17 @@ async function appendWorkflowStatesSafely(
   }
   const nextStates=[...wf.states];
   for(const ns of additions){
-    const doneIdx=nextStates.findIndex(s=>s.category==='done');
-    if(ns.category!=='done'&&doneIdx>=0)nextStates.splice(doneIdx,0,{name:ns.name,category:ns.category});
-    else nextStates.push({name:ns.name,category:ns.category});
+    if(ns.category==='todo'){
+      let lastTodo=-1;
+      for(let i=0;i<nextStates.length;i++)if(nextStates[i].category==='todo')lastTodo=i;
+      nextStates.splice(lastTodo+1,0,{name:ns.name,category:ns.category});
+    }else if(ns.category!=='done'){
+      const doneIdx=nextStates.findIndex(s=>s.category==='done');
+      if(doneIdx>=0)nextStates.splice(doneIdx,0,{name:ns.name,category:ns.category});
+      else nextStates.push({name:ns.name,category:ns.category});
+    }else{
+      nextStates.push({name:ns.name,category:ns.category});
+    }
   }
   const nextWf={...wf,states:nextStates};
   const doneNames=nextStates.filter(s=>s.category==='done').map(s=>s.name);
@@ -767,9 +833,14 @@ plans.delete('/plan-tasks/:id',async(req,res)=>{
 
 async function createBoardIssueForTask(c:PoolClient,req:any,project:any,planStart:string|null,task:any){
   if(task.issue_id)return task.issue_id as string;
-  const todoState=project.workflow?.states?.find((s:{category:string})=>s.category==='todo')?.name||project.workflow?.states?.[0]?.name||'To do';
+  const states:(Array<{name:string;category:string}>)=project.workflow?.states||[];
+  const dlRow=task.deliverable_id?(await c.query('SELECT visible_statuses FROM project_deliverables WHERE id=$1',[task.deliverable_id])).rows[0]:null;
+  const visible=Array.isArray(dlRow?.visible_statuses)&&dlRow.visible_statuses.length?dlRow.visible_statuses:null;
+  const filteredStates=visible?states.filter(s=>visible.includes(s.name)):states;
+  const todoState=filteredStates.find(s=>s.category==='todo')?.name||filteredStates[0]?.name||states.find(s=>s.category==='todo')?.name||states[0]?.name||'To do';
   const issueType=(project.issue_types||[]).includes('Task')?'Task':(project.issue_types?.[0]||'Task');
   const assignee=task.assignee_id??req.user!.memberId;
+  await ensureProjectMembersForAssignees(c,project,[assignee]);
   const dates=scheduleDates(planStart,task.day_number,task.duration_days,task.start_week,task.end_week);
   const counter=(await c.query('UPDATE projects SET next_issue=next_issue+1 WHERE id=$1 RETURNING next_issue-1 AS n',[project.id])).rows[0];
   const issueId=`${project.id}-${counter.n}`;
@@ -797,6 +868,7 @@ async function createBoardIssueForDeliverable(c:PoolClient,req:any,project:any,p
   const todoState=filteredStates.find(s=>s.category==='todo')?.name||filteredStates[0]?.name||states[0]?.name||'To do';
   const issueType=(project.issue_types||[]).includes('Task')?'Task':(project.issue_types?.[0]||'Task');
   const dlAssignees=Array.isArray(dl.assignee_ids)&&dl.assignee_ids.length?dl.assignee_ids.map(Number):[req.user!.memberId];
+  await ensureProjectMembersForAssignees(c,project,dlAssignees);
   const assignee=dlAssignees[0];
   const startStr=dl.start_date?new Date(dl.start_date).toISOString().slice(0,10):null;
   const dueStr=dl.due_date?new Date(dl.due_date).toISOString().slice(0,10):null;

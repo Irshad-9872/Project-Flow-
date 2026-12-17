@@ -43,7 +43,7 @@ timesheets.delete('/worklogs/:id',async(req,res)=>{
 timesheets.get('/timesheets',async(req,res)=>{
   const scope=z.enum(['mine','review']).parse(req.query.scope||'mine');
   if(scope==='review'&&!['admin','manager'].includes(req.user!.role))fail('Manager permission required',403);
-  res.json((await pool.query(`SELECT t.id,t.user_id,to_char(t.week_start,'YYYY-MM-DD') AS week_start,t.status,t.notes,t.reviewer_id,u.display_name AS name,
+  res.json((await pool.query(`SELECT t.id,t.user_id,to_char(t.week_start,'YYYY-MM-DD') AS week_start,t.status,t.notes,t.reviewer_id,t.notif_dismissed,COALESCE(t.approved_at,t.created_at) AS approved_at,t.created_at,u.display_name AS name,
     COALESCE((SELECT sum(w.hours)::float FROM worklogs w WHERE w.member_id=u.member_id AND w.work_date>=t.week_start AND w.work_date<t.week_start+7),0) AS hours
     FROM timesheet_submissions t JOIN auth_users u ON u.id=t.user_id
     WHERE u.organization_id=$2 AND ${scope==='mine'?'t.user_id=$1':"t.user_id<>$1 AND t.status='submitted'"} ORDER BY t.week_start DESC,t.id DESC`,[req.user!.id,req.user!.organizationId])).rows);
@@ -149,9 +149,24 @@ timesheets.post('/timesheets',async(req,res)=>{
   await transaction(async c=>{
     await c.query('SELECT pg_advisory_xact_lock(728151,$1)',[req.user!.memberId]);
     if(!(await c.query('SELECT id FROM worklogs WHERE member_id=$1 AND work_date>=$2::date AND work_date<$2::date+7 LIMIT 1',[req.user!.memberId,f.week])).rowCount)fail('Log work for this week before submitting it',400);
-    const r=await c.query("INSERT INTO timesheet_submissions(user_id,week_start,status) VALUES($1,$2,'submitted') ON CONFLICT(user_id,week_start) DO UPDATE SET status='submitted',notes='',reviewer_id=NULL,created_at=now() WHERE timesheet_submissions.status='rejected' RETURNING id",[req.user!.id,f.week]);
+    const r=await c.query("INSERT INTO timesheet_submissions(user_id,week_start,status) VALUES($1,$2,'submitted') ON CONFLICT(user_id,week_start) DO UPDATE SET status='submitted',notes='',reviewer_id=NULL,approved_at=NULL,notif_dismissed=false,created_at=now() WHERE timesheet_submissions.status='rejected' RETURNING id",[req.user!.id,f.week]);
     if(!r.rowCount)fail('This week is already submitted or approved',409);
     await audit(c,req,'timesheet_submitted',String(r.rows[0].id));
   });res.status(201).json({ok:true});
 });
-timesheets.patch('/timesheets/:id',async(req,res)=>{if(!['admin','manager'].includes(req.user!.role))fail('Manager permission required',403);const f=z.object({status:z.enum(['approved','rejected']),notes:z.string().max(1000).default('')}).parse(req.body);await transaction(async c=>{const r=await c.query("UPDATE timesheet_submissions SET status=$1,notes=$2,reviewer_id=$3 WHERE id=$4 AND status='submitted' AND user_id<>$3 AND user_id IN (SELECT id FROM auth_users WHERE organization_id=$5) RETURNING id,user_id,to_char(week_start,'YYYY-MM-DD') AS week_start",[f.status,f.notes,req.user!.id,req.params.id,req.user!.organizationId]);if(!r.rowCount)fail('Submission unavailable or you cannot approve your own timesheet',409);await audit(c,req,'timesheet_'+f.status,String(r.rows[0].id));if(f.status==='approved'){const row=r.rows[0];const weekEnd=new Date(row.week_start+'T00:00:00Z');weekEnd.setUTCDate(weekEnd.getUTCDate()+6);const endStr=weekEnd.toISOString().slice(0,10);const msg='Your timesheet for '+row.week_start+' — '+endStr+' has been approved ✓';await c.query('INSERT INTO activity(action,project_id,actor_id,organization_id) VALUES($1,NULL,$2,(SELECT organization_id FROM auth_users WHERE id=$2))',[msg,row.user_id]);await c.query('INSERT INTO notifications(user_id,project_id,issue_id,title,body) VALUES($1,NULL,NULL,$2,$3)',[row.user_id,'Timesheet approved',msg]);await c.query("SELECT pg_notify('projectflow_events',$1)",[JSON.stringify({organizationId:req.user!.organizationId})])}});res.json({ok:true})});
+timesheets.patch('/timesheets/:id',async(req,res)=>{if(!['admin','manager'].includes(req.user!.role))fail('Manager permission required',403);const f=z.object({status:z.enum(['approved','rejected']),notes:z.string().max(1000).default('')}).parse(req.body);await transaction(async c=>{const r=await c.query("UPDATE timesheet_submissions SET status=$1,notes=$2,reviewer_id=$3,approved_at=CASE WHEN $1='approved' THEN now() ELSE NULL END,notif_dismissed=false WHERE id=$4 AND status='submitted' AND user_id<>$3 AND user_id IN (SELECT id FROM auth_users WHERE organization_id=$5) RETURNING id,user_id,to_char(week_start,'YYYY-MM-DD') AS week_start",[f.status,f.notes,req.user!.id,req.params.id,req.user!.organizationId]);if(!r.rowCount)fail('Submission unavailable or you cannot approve your own timesheet',409);await audit(c,req,'timesheet_'+f.status,String(r.rows[0].id));if(f.status==='approved'){const row=r.rows[0];const weekEnd=new Date(row.week_start+'T00:00:00Z');weekEnd.setUTCDate(weekEnd.getUTCDate()+6);const endStr=weekEnd.toISOString().slice(0,10);const msg='Your timesheet for '+row.week_start+' — '+endStr+' has been approved ✓';await c.query('INSERT INTO activity(action,project_id,actor_id,organization_id) VALUES($1,NULL,$2,(SELECT organization_id FROM auth_users WHERE id=$2))',[msg,row.user_id]);await c.query('INSERT INTO notifications(user_id,project_id,issue_id,title,body) VALUES($1,NULL,NULL,$2,$3)',[row.user_id,'Timesheet approved',msg]);await c.query("SELECT pg_notify('projectflow_events',$1)",[JSON.stringify({organizationId:req.user!.organizationId})])}});res.json({ok:true})});
+timesheets.post('/timesheets/:id/dismiss-notification',async(req,res)=>{
+  const id=Number(req.params.id);
+  if(!Number.isInteger(id)||id<=0)fail('Timesheet not found');
+  await transaction(async c=>{
+    const r=await c.query('UPDATE timesheet_submissions SET notif_dismissed=true WHERE id=$1 AND user_id=$2 RETURNING id',[id,req.user!.id]);
+    if(!r.rowCount)fail('Timesheet not found');
+  });
+  res.json({ok:true});
+});
+timesheets.post('/timesheets/dismiss-notifications',async(req,res)=>{
+  await transaction(async c=>{
+    await c.query("UPDATE timesheet_submissions SET notif_dismissed=true WHERE user_id=$1 AND status='approved' AND NOT notif_dismissed",[req.user!.id]);
+  });
+  res.json({ok:true});
+});
